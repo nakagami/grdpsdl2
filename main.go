@@ -76,34 +76,32 @@ func ensureOpaqueBGRA(data []byte) {
 //
 // Slow-path (legacy bit-depth) bitmaps are uncommon; a shared BGRA scratch
 // buffer is reused across those patches to avoid per-patch allocations.
-// Fast-path (BitsPerPixel==4, native BGRA) bitmaps use one SDL_UpdateTexture
-// call per patch.  SDL_LockTexture on macOS/Metal returns a zero-initialised
-// staging buffer rather than existing texture content, so batching patches into
-// a single Lock+Unlock would paint black over any gap; per-patch UpdateTexture
-// avoids this.  Both cases are handled in a single loop over bs.
+// Fast-path (BitsPerPixel==4, native BGRA) bitmaps skip conversion entirely.
+// Both paths share the same clipping logic so that partially off-screen
+// patches are painted (clipped) instead of being rejected by SDL_UpdateTexture.
+// One SDL_UpdateTexture call is issued per patch: SDL_LockTexture on
+// macOS/Metal returns a zero-initialised staging buffer rather than existing
+// texture content, so batching patches into a single Lock+Unlock would paint
+// black over any gap.
 func paintImages(bs []grdp.Bitmap, texture *sdl.Texture, width, height int, dirtyRects *[]sdl.Rect) {
+	if texture == nil {
+		return
+	}
 	var bgraBuf []byte
 	for _, bm := range bs {
+		data := bm.Data
 		if bm.BitsPerPixel != 4 {
 			// Slow path: convert legacy bit-depth to BGRA32, reusing bgraBuf.
 			bgraBuf = bm.FillBGRA(bgraBuf)
-			if len(bgraBuf) == 0 {
-				continue
-			}
-			ensureOpaqueBGRA(bgraBuf)
-			w := min(bm.DestRight-bm.DestLeft+1, bm.Width)
-			h := min(bm.DestBottom-bm.DestTop+1, bm.Height)
-			rect := sdl.Rect{X: int32(bm.DestLeft), Y: int32(bm.DestTop), W: int32(w), H: int32(h)}
-			texture.Update(&rect, unsafe.Pointer(&bgraBuf[0]), bm.Width*4)
-			*dirtyRects = append(*dirtyRects, rect)
+			data = bgraBuf
+		}
+		// The source must hold a full bm.Width*bm.Height BGRA image; anything
+		// smaller indicates a corrupt/short decode and must not be uploaded
+		// (it would read out of bounds or paint stale scratch-buffer pixels).
+		if bm.Width <= 0 || bm.Height <= 0 || len(data) < bm.Width*bm.Height*4 {
 			continue
 		}
-
-		// Fast path: native BGRA — one SDL_UpdateTexture per patch.
-		if len(bm.Data) == 0 {
-			continue
-		}
-		ensureOpaqueBGRA(bm.Data)
+		ensureOpaqueBGRA(data)
 		w := min(bm.DestRight-bm.DestLeft+1, bm.Width)
 		h := min(bm.DestBottom-bm.DestTop+1, bm.Height)
 		if w <= 0 || h <= 0 {
@@ -120,7 +118,7 @@ func paintImages(bs []grdp.Bitmap, texture *sdl.Texture, width, height int, dirt
 		srcRow := y0 - bm.DestTop
 		srcOff := srcRow*bm.Width*4 + srcCol*4
 		rect := sdl.Rect{X: int32(x0), Y: int32(y0), W: int32(x1 - x0), H: int32(y1 - y0)}
-		texture.Update(&rect, unsafe.Pointer(&bm.Data[srcOff]), bm.Width*4)
+		texture.Update(&rect, unsafe.Pointer(&data[srcOff]), bm.Width*4)
 		*dirtyRects = append(*dirtyRects, rect)
 	}
 }
@@ -454,7 +452,14 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	if err != nil {
 		return err
 	}
-	defer texture.Destroy()
+	// Destroy via a closure so the texture current at exit time is destroyed:
+	// resetAfterReconnect replaces these variables, and a plain
+	// `defer texture.Destroy()` would bind (and double-free) the original.
+	defer func() {
+		if texture != nil {
+			texture.Destroy()
+		}
+	}()
 	texture.SetBlendMode(sdl.BLENDMODE_BLEND)
 
 	// yuvTexture holds the most recent H264 frame as NV12 when supported,
@@ -484,9 +489,11 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 		slog.Warn("YUV texture unsupported, H264 will render via BGRA fallback", "err", err)
 		yuvTexture = nil
 	}
-	if yuvTexture != nil {
-		defer yuvTexture.Destroy()
-	}
+	defer func() {
+		if yuvTexture != nil {
+			yuvTexture.Destroy()
+		}
+	}()
 
 	// initYUVBlack writes neutral black (Y=0, chroma=128) into a YUV streaming
 	// texture so that any render before the first decoded H.264 frame shows black
@@ -533,9 +540,12 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	var lastH264DropNs atomic.Int64
 
 	// overlayDirtyRects accumulates the rects painted onto the overlay texture
-	// (non-H264 bitmap updates) since the last H264 frame.  When the next H264
-	// frame arrives we clear only these rects instead of zeroing the entire
-	// screen, cutting GPU texture-upload bandwidth significantly.
+	// (non-H264 bitmap updates) that have not yet been superseded by video
+	// content.  When a full-screen H264 frame arrives the whole overlay is
+	// wiped (clearOverlayDirty); when a partial H264 frame arrives, only the
+	// accumulated rects intersecting the frame are zeroed (clearDirtyRects),
+	// so stale patches never linger on top of new video content while
+	// persistent UI elsewhere survives.
 	// Pre-allocated with capacity 64 to avoid append reallocation on typical frames.
 	overlayDirtyRects := make([]sdl.Rect, 0, 64)
 
@@ -551,12 +561,37 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 
 	// clearOverlayDirty clears the entire overlay texture to transparent and resets state.
 	clearOverlayDirty := func() {
-		if !overlayHasContent && len(overlayDirtyRects) == 0 {
+		if texture == nil || (!overlayHasContent && len(overlayDirtyRects) == 0) {
 			return
 		}
 		texture.Update(nil, unsafe.Pointer(&overlayZero[0]), width*4)
 		overlayHasContent = false
 		overlayDirtyRects = overlayDirtyRects[:0]
+	}
+
+	// clearDirtyRects zeroes only the accumulated dirty rects that intersect
+	// frame (a just-arrived partial H264 frame) and removes them from the
+	// list.  Rects outside the frame are kept: they hold persistent UI
+	// patches that must survive until a video frame overlaps them.
+	// overlayHasContent is intentionally left untouched because such
+	// remaining patches may still be present.
+	clearDirtyRects := func(frame *sdl.Rect) {
+		if len(overlayDirtyRects) == 0 {
+			return
+		}
+		kept := overlayDirtyRects[:0]
+		for _, r := range overlayDirtyRects {
+			if frame.HasIntersection(&r) {
+				// overlayZero is fully transparent and holds at least
+				// r.W*r.H*4 bytes, so it can source any rect with pitch r.W*4.
+				if texture != nil {
+					texture.Update(&r, unsafe.Pointer(&overlayZero[0]), int(r.W)*4)
+				}
+			} else {
+				kept = append(kept, r)
+			}
+		}
+		overlayDirtyRects = kept
 	}
 
 	// lastServerActivity tracks the last time we received any data from the
@@ -582,20 +617,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	// reconnect).
 	neverShownConnectNs := time.Now().UnixNano()
 	neverShownLastKeyframeNs := int64(0)
-
-	// lastYUVFrameTime records the main-loop time when the most recent
-	// H.264 YUV frame was processed (including null frames that are dropped
-	// before rendering).  Used by the SW fallback BGRA watchdog to detect
-	// when the hardware decoder has stopped delivering YUV frames.  Zero
-	// means no YUV frame has been processed yet.
-	var lastYUVFrameTime atomic.Int64
-	// fullScreenBitmapStartTime records when the current streak of full-screen
-	// BGRA bitmap patches began.  Zero means no streak is active.
-	var fullScreenBitmapStartTime atomic.Int64
-	// lastFullScreenBitmapTime records the most recent full-screen BGRA
-	// bitmap patch.  Used to ensure the streak is still alive before
-	// triggering a reconnect.
-	var lastFullScreenBitmapTime atomic.Int64
 
 	// Register a custom SDL event type to wake the main loop when bitmaps arrive.
 	bitmapEventType := sdl.RegisterEvents(1)
@@ -736,6 +757,14 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			}
 			data = rgba
 		}
+		if bpp != 24 && bpp != 32 {
+			slog.Error("unsupported pointer bpp", "bpp", bpp)
+			return
+		}
+		if len(data) < int(width)*int(height)*4 {
+			slog.Error("pointer data truncated", "len", len(data), "width", width, "height", height)
+			return
+		}
 		surface, err := sdl.CreateRGBSurfaceWithFormatFrom(
 			unsafe.Pointer(&data[0]),
 			int32(width),
@@ -746,6 +775,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 		)
 		if err != nil {
 			slog.Error("surface", "err", err)
+			return
 		}
 		defer surface.Free()
 
@@ -771,13 +801,16 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	if yuvTexture != nil {
 		if yuvTextureFormat == sdlPixelFormatNV12 {
 			rdpClient.OnH264NV12(func(destX, destY, w, h int, y []byte, yStride int, uv []byte, uvStride int) {
-				everShowedFrame.Store(true)
 				lastServerActivity.Store(time.Now().UnixNano())
 
 				if isInvalidChromaNV12(uv, uvStride, w, h) {
 					slog.Debug("dropping invalid chroma NV12 frame (green guard)")
 					return
 				}
+				// Mark the session as alive only for frames that actually
+				// reach the texture; a stream of nothing but invalid frames
+				// must still trip the never-shown-a-frame watchdog.
+				everShowedFrame.Store(true)
 
 				ph := (h + 1) / 2
 				yLen := yStride * h
@@ -803,6 +836,10 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 				select {
 				case yuvCh <- frame:
 				default:
+					// Rendering pipeline is congested: a queued frame must be
+					// evicted (or this one dropped).  Record the drop so the
+					// main loop signals the server to lower H.264 bitrate.
+					lastH264DropNs.Store(time.Now().UnixNano())
 					select {
 					case old := <-yuvCh:
 						yuvBufPool.Put(old.buf)
@@ -820,13 +857,16 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			})
 		} else {
 			rdpClient.OnH264I420(func(destX, destY, w, h int, y []byte, yStride int, u []byte, uStride int, v []byte, vStride int) {
-				everShowedFrame.Store(true)
 				lastServerActivity.Store(time.Now().UnixNano())
 
 				if isInvalidChromaI420(u, v, uStride, vStride, w, h) {
 					slog.Debug("dropping invalid chroma I420 frame (green guard)")
 					return
 				}
+				// Mark the session as alive only for frames that actually
+				// reach the texture; a stream of nothing but invalid frames
+				// must still trip the never-shown-a-frame watchdog.
+				everShowedFrame.Store(true)
 
 				ph := (h + 1) / 2
 				yLen := yStride * h
@@ -856,6 +896,10 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 				select {
 				case yuvCh <- frame:
 				default:
+					// Rendering pipeline is congested: a queued frame must be
+					// evicted (or this one dropped).  Record the drop so the
+					// main loop signals the server to lower H.264 bitrate.
+					lastH264DropNs.Store(time.Now().UnixNano())
 					select {
 					case old := <-yuvCh:
 						yuvBufPool.Put(old.buf)
@@ -923,11 +967,35 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 		connectionErrorPending.Store(false)
 		overlayDirtyRects = overlayDirtyRects[:0]
 		overlayHasContent = false
-		texture.Destroy()
+		// Drop frames and bitmap patches queued by the previous session: their
+		// dimensions and content belong to the old connection and must not be
+		// painted onto the freshly created textures.
+	drainYUVOnReset:
+		for {
+			select {
+			case f := <-yuvCh:
+				yuvBufPool.Put(f.buf)
+			default:
+				break drainYUVOnReset
+			}
+		}
+		bitmapMu.Lock()
+		for i := range pendingBitmaps {
+			bitmapBufPool.Put(pendingBitmaps[i].Data)
+		}
+		pendingBitmaps = pendingBitmaps[:0]
+		bitmapMu.Unlock()
+		if texture != nil {
+			texture.Destroy()
+		}
 		var rerr error
 		texture, rerr = renderer.CreateTexture(uint32(sdl.PIXELFORMAT_BGRA32), sdl.TEXTUREACCESS_STREAMING, w, h)
 		if rerr != nil {
+			// Leave texture nil so paint/render paths skip it instead of
+			// dereferencing a destroyed texture; it is retried on the next
+			// reconnect.
 			slog.Error("CreateTexture after reconnect failed", "err", rerr)
+			texture = nil
 		} else {
 			texture.SetBlendMode(sdl.BLENDMODE_BLEND)
 			overlayZero = make([]byte, int(w)*int(h)*4)
@@ -944,9 +1012,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			}
 		}
 		yuvReady = false
-		lastYUVFrameTime.Store(0)
-		fullScreenBitmapStartTime.Store(0)
-		lastFullScreenBitmapTime.Store(0)
 		ap.reopenNeeded.Store(false)
 		ap.reset()
 		renderDirty = 3
@@ -1075,20 +1140,22 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			if haveYUV {
 				isFullScreen := latestYUV.destX == 0 && latestYUV.destY == 0 &&
 					latestYUV.w >= width && latestYUV.h >= height
-				if isFullScreen {
-					clearOverlayDirty()
-				}
 				rectW := min(latestYUV.w, width-latestYUV.destX)
 				rectH := min(latestYUV.h, height-latestYUV.destY)
 				if rectW > 0 && rectH > 0 {
 					rect := sdl.Rect{X: int32(latestYUV.destX), Y: int32(latestYUV.destY), W: int32(rectW), H: int32(rectH)}
+					if isFullScreen {
+						clearOverlayDirty()
+					} else {
+						// Partial frame: wipe only the overlay patches that
+						// overlap the refreshed video region so they do not
+						// linger on top of the new content.
+						clearDirtyRects(&rect)
+					}
 					uploadYUVFrame(latestYUV, yuvTexture, &rect)
 				}
 				yuvBufPool.Put(latestYUV.buf)
 				yuvReady = true
-				lastYUVFrameTime.Store(nowNs)
-				fullScreenBitmapStartTime.Store(0)
-				lastFullScreenBitmapTime.Store(0)
 				renderDirty = 3
 			}
 		}
@@ -1109,28 +1176,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			paintImages(allBitmaps, texture, width, height, &overlayDirtyRects)
 			if len(overlayDirtyRects) > prevLen {
 				overlayHasContent = true
-			}
-			// Track full-screen BGRA patches for the SW fallback watchdog.
-			// A full-screen patch covering the whole window usually means the
-			// server is sending video as BGRA because the H.264 hardware decoder
-			// has stalled and grdp fell back to software decoding.
-			hasFullScreen := false
-			for _, bm := range allBitmaps {
-				patchW := bm.DestRight - bm.DestLeft + 1
-				patchH := bm.DestBottom - bm.DestTop + 1
-				if patchW >= width && patchH >= height {
-					hasFullScreen = true
-					break
-				}
-			}
-			if hasFullScreen {
-				if fullScreenBitmapStartTime.Load() == 0 {
-					fullScreenBitmapStartTime.Store(nowNs)
-				}
-				lastFullScreenBitmapTime.Store(nowNs)
-			} else {
-				fullScreenBitmapStartTime.Store(0)
-				lastFullScreenBitmapTime.Store(0)
 			}
 			for i := range allBitmaps {
 				bitmapBufPool.Put(allBitmaps[i].Data)
@@ -1158,7 +1203,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			}
 			// Skip the overlay copy when the texture is fully transparent or when
 			// content is held back during the initial connection warm-up.
-			if canShowContent && (overlayHasContent || !yuvReady) {
+			if canShowContent && texture != nil && (overlayHasContent || !yuvReady) {
 				renderer.Copy(texture, nil, nil)
 			}
 			renderer.Present()
