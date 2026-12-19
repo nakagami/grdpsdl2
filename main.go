@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,31 @@ func abs(x int) int {
 		return -x
 	}
 	return x
+}
+
+func parseWindowSize(value string) (int, int, error) {
+	value = strings.TrimSpace(value)
+	wText, hText, ok := strings.Cut(value, "x")
+	if !ok || wText == "" || hText == "" || strings.Contains(hText, "x") {
+		return 0, 0, fmt.Errorf("expected WxH, got %q", value)
+	}
+	w, err := strconv.Atoi(wText)
+	if err != nil || w <= 0 {
+		return 0, 0, fmt.Errorf("invalid width in %q", value)
+	}
+	h, err := strconv.Atoi(hText)
+	if err != nil || h <= 0 {
+		return 0, 0, fmt.Errorf("invalid height in %q", value)
+	}
+	return w, h, nil
+}
+
+func scaleMouseCoordinate(value, remoteSize, localSize int) int {
+	if localSize <= 0 || remoteSize == localSize {
+		return value
+	}
+	scaled := (int64(value)*int64(remoteSize) + int64(localSize)/2) / int64(localSize)
+	return int(max(int64(0), min(int64(remoteSize-1), scaled)))
 }
 
 // fillBytes sets every element of s to v using a doubling-copy strategy.
@@ -361,6 +387,7 @@ type renderUpdate struct {
 }
 
 func mainLoop(hostPort, domain, user, password string, width, height int, swapAltMeta bool, keyboardType, keyboardLayout string, disableAVC444 bool) (err error) {
+	slog.Info("Initial window size", "width", width, "height", height)
 	cursorCache := make(map[uint16]*sdl.Cursor)
 	showCursor := true
 
@@ -415,20 +442,27 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 
 	// Pump pending OS events so any initial window-size adjustment (e.g. the
 	// OS constraining the window to the available screen area) is delivered
-	// before we start the RDP session. This prevents an immediate
-	// resize→reconnect on startup.
+	// before we start the RDP session. Consume those events without replacing
+	// the requested remote desktop size: the client surface can be scaled to
+	// the local drawable while the server keeps GRDP_WINDOW_SIZE.
 	sdl.PumpEvents()
 	for {
 		ev := sdl.PollEvent()
 		if ev == nil {
 			break
 		}
-		if we, ok := ev.(*sdl.WindowEvent); ok &&
-			(we.Event == sdl.WINDOWEVENT_RESIZED || we.Event == sdl.WINDOWEVENT_SIZE_CHANGED) {
-			width = int(we.Data1)
-			height = int(we.Data2)
+		if _, ok := ev.(*sdl.WindowEvent); ok {
+			// The next genuine resize event is handled by the main loop.
+			continue
 		}
 	}
+	appliedW, appliedH := window.GetSize()
+	if int(appliedW) != width || int(appliedH) != height {
+		slog.Info("Local window size constrained by OS; preserving remote desktop size",
+			"configuredWidth", width, "configuredHeight", height,
+			"width", appliedW, "height", appliedH)
+	}
+	localWidth, localHeight := int(appliedW), int(appliedH)
 	// Prefer an accelerated renderer with VSync so that renderer.Present()
 	// waits for the display vblank.  This caps rendering to the display
 	// refresh rate (60/120 Hz), eliminates tearing, and lets the H.264
@@ -950,6 +984,8 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	// the resize-reconnect and video-stall-reconnect paths.
 	resetAfterReconnect := func(w, h int32) {
 		width, height = int(w), int(h)
+		lw, lh := window.GetSize()
+		localWidth, localHeight = int(lw), int(lh)
 		lastServerActivity.Store(0)
 		neverShownConnectNs = time.Now().UnixNano()
 		neverShownLastKeyframeNs = 0
@@ -1020,6 +1056,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 
 			case *sdl.WindowEvent:
 				if t.Event == sdl.WINDOWEVENT_RESIZED || t.Event == sdl.WINDOWEVENT_SIZE_CHANGED {
+					localWidth, localHeight = int(t.Data1), int(t.Data2)
 					dw := abs(int(t.Data1) - width)
 					dh := abs(int(t.Data2) - height)
 					if dw > 2 || dh > 2 {
@@ -1040,13 +1077,16 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 
 			case *sdl.MouseMotionEvent:
 				mouseMoved = true
-				lastMouseX, lastMouseY = int(t.X), int(t.Y)
+				lastMouseX = scaleMouseCoordinate(int(t.X), width, localWidth)
+				lastMouseY = scaleMouseCoordinate(int(t.Y), height, localHeight)
 
 			case *sdl.MouseButtonEvent:
+				x := scaleMouseCoordinate(int(t.X), width, localWidth)
+				y := scaleMouseCoordinate(int(t.Y), height, localHeight)
 				if t.State == sdl.PRESSED {
-					rdpClient.MouseDown(int(t.Button)-1, int(t.X), int(t.Y))
+					rdpClient.MouseDown(int(t.Button)-1, x, y)
 				} else {
-					rdpClient.MouseUp(int(t.Button)-1, int(t.X), int(t.Y))
+					rdpClient.MouseUp(int(t.Button)-1, x, y)
 				}
 
 			case *sdl.MouseWheelEvent:
@@ -1469,9 +1509,13 @@ func main() {
 	password := os.Getenv("GRDP_PASSWORD")
 	keyboardType := os.Getenv("GRDP_KEYBOARD_TYPE")
 	keyboardLayout := os.Getenv("GRDP_KEYBOARD_LAYOUT")
-	var width, height int
-	_, err := fmt.Sscanf(os.Getenv("GRDP_WINDOW_SIZE"), "%dx%d", &width, &height)
+	windowSize := os.Getenv("GRDP_WINDOW_SIZE")
+	width, height, err := parseWindowSize(windowSize)
 	if err != nil {
+		if windowSize != "" {
+			slog.Warn("Invalid GRDP_WINDOW_SIZE, using default",
+				"value", windowSize, "err", err)
+		}
 		width, height = 1280, 800
 	}
 
