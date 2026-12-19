@@ -354,6 +354,12 @@ type yuvFrame struct {
 	buf                []byte
 }
 
+type renderUpdate struct {
+	generation uint64
+	yuv        yuvFrame
+	bitmaps    []grdp.Bitmap
+}
+
 func mainLoop(hostPort, domain, user, password string, width, height int, swapAltMeta bool, keyboardType, keyboardLayout string, disableAVC444 bool) (err error) {
 	cursorCache := make(map[uint16]*sdl.Cursor)
 	showCursor := true
@@ -526,9 +532,9 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	// Initialise texture to transparent now so blending is correct from the first frame.
 	texture.Update(nil, unsafe.Pointer(&overlayZero[0]), width*4)
 
-	var bitmapMu sync.Mutex
-	var pendingBitmaps []grdp.Bitmap
-	yuvCh := make(chan yuvFrame, 32)
+	renderCh := make(chan renderUpdate, 32)
+	var connectionGeneration atomic.Uint64
+	connectionGeneration.Store(1)
 	yuvReady := false // true once any H264 frame has been rendered
 	clipboardFromServer := make(chan string, 4)
 	clipboardReqCh := make(chan chan string, 1)
@@ -538,6 +544,42 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	// hint that tells the RDP server to reduce H.264 bitrate when SDL's
 	// rendering pipeline is congested.
 	var lastH264DropNs atomic.Int64
+
+	releaseRenderUpdate := func(update renderUpdate) {
+		if update.bitmaps != nil {
+			for i := range update.bitmaps {
+				bitmapBufPool.Put(update.bitmaps[i].Data)
+			}
+			return
+		}
+		if update.yuv.buf != nil {
+			yuvBufPool.Put(update.yuv.buf)
+		}
+	}
+
+	enqueueRenderUpdate := func(update renderUpdate) {
+		update.generation = connectionGeneration.Load()
+		select {
+		case renderCh <- update:
+			return
+		default:
+		}
+
+		lastH264DropNs.Store(time.Now().UnixNano())
+		select {
+		case old := <-renderCh:
+			releaseRenderUpdate(old)
+		default:
+		}
+		select {
+		case renderCh <- update:
+		default:
+			releaseRenderUpdate(update)
+		}
+	}
+	beginReconnect := func() {
+		connectionGeneration.Add(1)
+	}
 
 	// overlayDirtyRects accumulates the rects painted onto the overlay texture
 	// (non-H264 bitmap updates) that have not yet been superseded by video
@@ -610,7 +652,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	// videoStallTimeout before we have ever shown a real frame, the session
 	// is stuck (e.g. the decoder never recovered and the server also stopped
 	// responding), not idle, so the watchdog should reconnect unconditionally.
-	var everShowedFrame atomic.Bool
+	var everShowedFrame bool
 
 	// neverShownConnectNs marks when the current connection attempt began
 	// (set at the initial connect and reset after every successful
@@ -704,7 +746,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 		if len(bs) == 0 {
 			return
 		}
-		everShowedFrame.Store(true)
 		// Bitmap.Data is borrowed from grdp's internal pool; copy it before
 		// returning from this callback.  Reuse pooled buffers to avoid
 		// allocating fresh backing arrays on every frame.
@@ -719,9 +760,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			copy(buf, src)
 			bs[i].Data = buf
 		}
-		bitmapMu.Lock()
-		pendingBitmaps = append(pendingBitmaps, bs...)
-		bitmapMu.Unlock()
+		enqueueRenderUpdate(renderUpdate{bitmaps: bs})
 		// Wake the main loop immediately so it renders without waiting for
 		// WaitEventTimeout to expire.
 		if bitmapEventType != sdl.FIRSTEVENT && eventPending.CompareAndSwap(false, true) {
@@ -807,11 +846,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 					slog.Debug("dropping invalid chroma NV12 frame (green guard)")
 					return
 				}
-				// Mark the session as alive only for frames that actually
-				// reach the texture; a stream of nothing but invalid frames
-				// must still trip the never-shown-a-frame watchdog.
-				everShowedFrame.Store(true)
-
 				ph := (h + 1) / 2
 				yLen := yStride * h
 				uvLen := uvStride * ph
@@ -833,24 +867,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 					uvStride: uvStride,
 					buf:      buf,
 				}
-				select {
-				case yuvCh <- frame:
-				default:
-					// Rendering pipeline is congested: a queued frame must be
-					// evicted (or this one dropped).  Record the drop so the
-					// main loop signals the server to lower H.264 bitrate.
-					lastH264DropNs.Store(time.Now().UnixNano())
-					select {
-					case old := <-yuvCh:
-						yuvBufPool.Put(old.buf)
-					default:
-					}
-					select {
-					case yuvCh <- frame:
-					default:
-						yuvBufPool.Put(buf)
-					}
-				}
+				enqueueRenderUpdate(renderUpdate{yuv: frame})
 				if bitmapEventType != sdl.FIRSTEVENT && eventPending.CompareAndSwap(false, true) {
 					sdl.PushEvent(wakeEvent)
 				}
@@ -863,11 +880,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 					slog.Debug("dropping invalid chroma I420 frame (green guard)")
 					return
 				}
-				// Mark the session as alive only for frames that actually
-				// reach the texture; a stream of nothing but invalid frames
-				// must still trip the never-shown-a-frame watchdog.
-				everShowedFrame.Store(true)
-
 				ph := (h + 1) / 2
 				yLen := yStride * h
 				uLen := uStride * ph
@@ -893,24 +905,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 					vStride: vStride,
 					buf:     buf,
 				}
-				select {
-				case yuvCh <- frame:
-				default:
-					// Rendering pipeline is congested: a queued frame must be
-					// evicted (or this one dropped).  Record the drop so the
-					// main loop signals the server to lower H.264 bitrate.
-					lastH264DropNs.Store(time.Now().UnixNano())
-					select {
-					case old := <-yuvCh:
-						yuvBufPool.Put(old.buf)
-					default:
-					}
-					select {
-					case yuvCh <- frame:
-					default:
-						yuvBufPool.Put(buf)
-					}
-				}
+				enqueueRenderUpdate(renderUpdate{yuv: frame})
 				if bitmapEventType != sdl.FIRSTEVENT && eventPending.CompareAndSwap(false, true) {
 					sdl.PushEvent(wakeEvent)
 				}
@@ -935,17 +930,11 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	// neverShownKeyframeGrace is how long into a still-never-shown-a-frame
 	// connection attempt we wait before sending a single ForceRefresh
 	// (RequestKeyframe) request, ahead of the full videoStallTimeout
-	// reconnect.  Traffic capture shows the server sends roughly half a
-	// second of black warm-up frames and then goes completely silent (no
-	// traffic on any channel, not just video) for several seconds — the
-	// warm-up burst is reliably over well before this grace elapses, so a
-	// single request here does not race it (an earlier attempt sent 4
-	// requests every 2s starting at 1.5s, which did race the burst and
-	// produced visibly corrupted frames).  Must be comfortably less than
-	// videoStallTimeout to leave time for the server to respond before the
-	// reconnect fires.
+	// reconnect. The server can go silent after its warm-up burst, so one
+	// request nudges it without racing the stream with repeated refreshes.
+	// Must be comfortably less than videoStallTimeout to leave time for the
+	// server to respond before the reconnect fires.
 	const neverShownKeyframeGrace = 2500 * time.Millisecond
-	const neverShownKeyframeInterval = 2 * time.Second
 
 	// renderDirty counts down from 3 to 0.  It is set to 3 whenever new content
 	// arrives (YUV frame, bitmap patch, or reconnect).  The render trio
@@ -964,27 +953,16 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 		lastServerActivity.Store(0)
 		neverShownConnectNs = time.Now().UnixNano()
 		neverShownLastKeyframeNs = 0
+		everShowedFrame = false
+		decoderBrokenPending.Store(false)
 		connectionErrorPending.Store(false)
+		lastH264DropNs.Store(0)
 		overlayDirtyRects = overlayDirtyRects[:0]
 		overlayHasContent = false
-		// Drop frames and bitmap patches queued by the previous session: their
-		// dimensions and content belong to the old connection and must not be
-		// painted onto the freshly created textures.
-	drainYUVOnReset:
-		for {
-			select {
-			case f := <-yuvCh:
-				yuvBufPool.Put(f.buf)
-			default:
-				break drainYUVOnReset
-			}
-		}
-		bitmapMu.Lock()
-		for i := range pendingBitmaps {
-			bitmapBufPool.Put(pendingBitmaps[i].Data)
-		}
-		pendingBitmaps = pendingBitmaps[:0]
-		bitmapMu.Unlock()
+		// Keep queued updates: grdp waits for the old decode loop before
+		// logging in to the new session, so old callbacks precede new callbacks
+		// in this FIFO. Draining here would discard the new session's initial
+		// full-screen frames, which are especially important for AVC444.
 		if texture != nil {
 			texture.Destroy()
 		}
@@ -1021,10 +999,6 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 	var resizePending bool
 	var resizeTime time.Time
 	var resizeW, resizeH int32
-	// allBitmaps accumulates bitmaps drained from bitmapCh each render tick.
-	// Declared outside the loop so the backing array is reused across ticks.
-	var allBitmaps []grdp.Bitmap
-
 	for !quit {
 		// Always use a 50 ms timeout.  H.264 and bitmap callbacks push a wake
 		// event via sdl.PushEvent, so WaitEventTimeout returns near-immediately
@@ -1105,7 +1079,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 
 		// Update queueDepth congestion hint every loop iteration so the server
 		// reduces H.264 quality while we are dropping frames.  This fires even
-		// when all frames are dropped (yuvDoneCh / yuvCh never fire), which is
+		// when all frames are dropped (renderCh never advances), which is
 		// the most important case to signal.
 		if dropNs := lastH264DropNs.Load(); dropNs != 0 {
 			if nowNs-dropNs < int64(h264DropCooldown) {
@@ -1116,71 +1090,53 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			}
 		}
 
-		// Drain incoming bitmaps and update GPU texture on the main thread.
+		// Drain YUV and bitmap updates in callback order on the main thread.
 		// Clear the event-pending flag first so the next callback push is not suppressed.
 		eventPending.Store(false)
 
-		// Process H.264 YUV frames.
-		if yuvTexture != nil {
-			var latestYUV yuvFrame
-			haveYUV := false
-		drainYUV:
-			for {
-				select {
-				case frame := <-yuvCh:
-					if haveYUV {
-						yuvBufPool.Put(latestYUV.buf)
-					}
-					latestYUV = frame
-					haveYUV = true
-				default:
-					break drainYUV
+	drainRender:
+		for {
+			select {
+			case update := <-renderCh:
+				if update.generation != connectionGeneration.Load() {
+					releaseRenderUpdate(update)
+					continue
 				}
-			}
-			if haveYUV {
-				isFullScreen := latestYUV.destX == 0 && latestYUV.destY == 0 &&
-					latestYUV.w >= width && latestYUV.h >= height
-				rectW := min(latestYUV.w, width-latestYUV.destX)
-				rectH := min(latestYUV.h, height-latestYUV.destY)
-				if rectW > 0 && rectH > 0 {
-					rect := sdl.Rect{X: int32(latestYUV.destX), Y: int32(latestYUV.destY), W: int32(rectW), H: int32(rectH)}
-					if isFullScreen {
-						clearOverlayDirty()
-					} else {
-						// Partial frame: wipe only the overlay patches that
-						// overlap the refreshed video region so they do not
-						// linger on top of the new content.
-						clearDirtyRects(&rect)
+				if update.bitmaps != nil {
+					prevLen := len(overlayDirtyRects)
+					paintImages(update.bitmaps, texture, width, height, &overlayDirtyRects)
+					if len(overlayDirtyRects) > prevLen {
+						overlayHasContent = true
+						everShowedFrame = true
 					}
-					uploadYUVFrame(latestYUV, yuvTexture, &rect)
+					releaseRenderUpdate(update)
+					renderDirty = 3
+					continue
 				}
-				yuvBufPool.Put(latestYUV.buf)
-				yuvReady = true
-				renderDirty = 3
-			}
-		}
 
-		// Drain ALL pending bitmap batches and combine into one paintImages call.
-		// Processing every queued patch in a single call reduces cgo overhead,
-		// eliminates catch-up lag on burst updates, and provides a larger batch
-		// for the bounding-rect Lock optimisation when it is re-enabled.
-		allBitmaps = allBitmaps[:0]
-		bitmapMu.Lock()
-		if len(pendingBitmaps) > 0 {
-			allBitmaps = append(allBitmaps, pendingBitmaps...)
-			pendingBitmaps = pendingBitmaps[:0]
-		}
-		bitmapMu.Unlock()
-		if len(allBitmaps) > 0 {
-			prevLen := len(overlayDirtyRects)
-			paintImages(allBitmaps, texture, width, height, &overlayDirtyRects)
-			if len(overlayDirtyRects) > prevLen {
-				overlayHasContent = true
+				frame := update.yuv
+				if yuvTexture != nil {
+					isFullScreen := frame.destX == 0 && frame.destY == 0 &&
+						frame.w >= width && frame.h >= height
+					rectW := min(frame.w, width-frame.destX)
+					rectH := min(frame.h, height-frame.destY)
+					if rectW > 0 && rectH > 0 {
+						rect := sdl.Rect{X: int32(frame.destX), Y: int32(frame.destY), W: int32(rectW), H: int32(rectH)}
+						if isFullScreen {
+							clearOverlayDirty()
+						} else {
+							clearDirtyRects(&rect)
+						}
+						uploadYUVFrame(frame, yuvTexture, &rect)
+						everShowedFrame = true
+					}
+					yuvReady = true
+					renderDirty = 3
+				}
+				releaseRenderUpdate(update)
+			default:
+				break drainRender
 			}
-			for i := range allBitmaps {
-				bitmapBufPool.Put(allBitmaps[i].Data)
-			}
-			renderDirty = 3
 		}
 
 		// Render only when content has changed.  renderDirty counts down so that
@@ -1235,6 +1191,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			if dw > 2 || dh > 2 {
 				slog.Info("Window resized, reconnecting", "width", resizeW, "height", resizeH, "oldWidth", width, "oldHeight", height)
 				reconnecting.Store(1)
+				beginReconnect()
 				reconnErr := rdpClient.Reconnect(int(resizeW), int(resizeH))
 				reconnecting.Store(0)
 				if reconnErr != nil {
@@ -1249,10 +1206,12 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			w, h := window.GetSize()
 			slog.Info("Decoder broken, reconnecting", "width", w, "height", h)
 			reconnecting.Store(1)
+			beginReconnect()
 			reconnErr := rdpClient.Reconnect(int(w), int(h))
 			reconnecting.Store(0)
 			if reconnErr != nil {
 				slog.Error("Reconnect (decoder broken) failed", "err", reconnErr)
+				decoderBrokenPending.Store(true)
 			} else {
 				resetAfterReconnect(w, h)
 			}
@@ -1262,6 +1221,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 			w, h := window.GetSize()
 			slog.Info("Connection error detected, reconnecting immediately", "width", w, "height", h)
 			reconnecting.Store(1)
+			beginReconnect()
 			reconnErr := rdpClient.Reconnect(int(w), int(h))
 			reconnecting.Store(0)
 			if reconnErr != nil {
@@ -1283,21 +1243,13 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 		// resetting the stall clock and prevent this from ever firing.
 		//
 		// Before giving up and reconnecting, send a single ForceRefresh
-		// keyframe request at neverShownKeyframeGrace: the server goes
-		// completely silent after its initial black warm-up burst, and this
-		// lightweight nudge can make it resend the now-painted desktop
-		// without paying for a full reconnect.  Only one request is sent
-		// (unlike the earlier 4-requests-every-2s ladder, which started
-		// during the still-active warm-up burst and produced visibly
-		// corrupted frames) — if it doesn't help, the reconnect below still
-		// fires at videoStallTimeout.
-		if !everShowedFrame.Load() && !resizePending {
+		// keyframe request at neverShownKeyframeGrace. Repeated refreshes can
+		// overlap the server's warm-up stream and corrupt decoded frames.
+		if !everShowedFrame && !resizePending {
 			neverShownElapsed := time.Duration(nowNs - neverShownConnectNs)
-			if neverShownElapsed >= neverShownKeyframeGrace &&
-				(neverShownLastKeyframeNs == 0 || time.Duration(nowNs-neverShownLastKeyframeNs) >= 2*time.Second) {
-				slog.Warn("Black screen, sending ForceRefresh and MouseMove",
+			if neverShownLastKeyframeNs == 0 && neverShownElapsed >= neverShownKeyframeGrace {
+				slog.Info("No frame yet, sending ForceRefresh",
 					"sinceStart", neverShownElapsed.Round(time.Millisecond))
-				rdpClient.MouseMove(500, 500)
 				rdpClient.RequestKeyframe()
 				neverShownLastKeyframeNs = nowNs
 			}
@@ -1306,6 +1258,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 				slog.Warn("Video stalled without ever showing a frame, reconnecting",
 					"stalled", neverShownElapsed.Round(time.Millisecond), "width", w, "height", h)
 				reconnecting.Store(1)
+				beginReconnect()
 				reconnErr := rdpClient.Reconnect(int(w), int(h))
 				reconnecting.Store(0)
 				if reconnErr != nil {
@@ -1333,6 +1286,7 @@ func mainLoop(hostPort, domain, user, password string, width, height int, swapAl
 					slog.Warn("Video stalled after connection error, reconnecting",
 						"stalled", elapsed.Round(time.Millisecond), "width", w, "height", h)
 					reconnecting.Store(1)
+					beginReconnect()
 					reconnErr := rdpClient.Reconnect(int(w), int(h))
 					reconnecting.Store(0)
 					if reconnErr != nil {
